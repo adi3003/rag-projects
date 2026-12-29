@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Search comparison</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  main{padding-bottom:48px;display:grid;gap:20px}
+  #question{flex:1;min-width:200px}
+  .methods{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-top:10px}
+  @media (max-width:980px){.methods{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media (max-width:560px){.methods{grid-template-columns:minmax(0,1fr)}}
+  .method h3{font-size:1rem;margin:0}
+  .method .about{font-size:.85rem;min-height:4.5em;margin:2px 0 8px}
+  .method ol{list-style:none;margin:0;padding:0}
+  .method li{border-top:1px solid var(--line);padding:9px 0;font-size:.9rem}
+  .method li.right{background:var(--tint);border-radius:8px;padding-inline:8px}
+  .method li b{display:block}
+  .best{font-weight:700;color:var(--accent)}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>Search comparison</h1>
+  <p class="soft">One question, four search methods, side by side. Then measure all of them on questions with known answers.</p>
+</header>
+<main>
+  <section class="card">
+    <form class="row" id="form" style="margin-top:0">
+      <input type="text" id="question" maxlength="500" placeholder="Type a question" aria-label="Your question">
+      <button id="send">Search</button>
+    </form>
+    <div class="row">
+      <label class="soft" for="labelled">Or pick a question with a known answer</label>
+      <select id="labelled"></select>
+    </div>
+    <div class="status" id="status" role="status"></div>
+    <div class="methods" id="methods" aria-live="polite"></div>
+  </section>
+  <section class="card">
+    <h2>Measure on all labelled questions</h2>
+    <p class="soft" id="dataset"></p>
+    <div class="row">
+      <button id="measure">Measure all four</button>
+      <label class="button quiet">Use my own JSON file<input type="file" id="upload" accept=".json,application/json" hidden></label>
+      <button class="quiet" id="reset">Back to the sample</button>
+    </div>
+    <div class="status" id="measure-status" role="status"></div>
+    <div id="report" hidden>
+      <div class="scroll"><table>
+        <thead><tr><th>Method</th><th class="num">Recall@5</th><th class="num">MRR</th><th class="num">Time per question</th></tr></thead>
+        <tbody id="summary"></tbody>
+      </table></div>
+      <p class="soft" style="margin-top:12px">Recall@5: how often the right document is in the first five results. MRR: 1 when it is always first, lower when it comes later.</p>
+      <details><summary>Place of the right document for each question</summary>
+        <div class="scroll"><table>
+          <thead><tr><th>Question</th><th class="num">Keyword</th><th class="num">Vector</th><th class="num">Hybrid</th><th class="num">Re-ranked</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table></div>
+      </details>
+    </div>
+  </section>
+</main>
+<script src="/static/ui.js"></script>
+<script>
+const NAMES = {
+  keyword: ["Keyword (BM25)", "Matches the exact words. Good for codes and names."],
+  vector: ["Vector", "Matches the meaning, even with other words."],
+  hybrid: ["Hybrid", "Joins both lists by their places."],
+  reranked: ["Hybrid + re-rank", "A second model reads each result again."],
+};
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function setMeasureStatus(text, kind = "") {
+  $("measure-status").textContent = text;
+  $("measure-status").className = "status " + kind;
+}
+
+function showDataset(data) {
+  $("dataset").textContent = `${data.name}: ${data.documents} documents, ${data.questions.length} questions.`;
+  const first = element("option", "Choose…");
+  first.value = "";
+  $("labelled").replaceChildren(first, ...data.questions.map((q) => element("option", q)));
+  $("report").hidden = true;
+}
+
+async function search(question) {
+  setStatus("Searching. The first run also downloads two small models.", "busy");
+  $("send").disabled = true;
+  try {
+    const data = await (await callApi("/api/search", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question }),
+    })).json();
+    setStatus(data.labelled ? "The right document is marked." : "");
+    $("methods").replaceChildren(...data.methods.map((method) => {
+      const box = element("div", "", "method");
+      const list = element("ol", "");
+      for (const result of method.results) {
+        const row = element("li", "", result.right ? "right" : "");
+        row.append(element("b", (result.right ? "✓ " : "") + (result.title || result.id)), element("span", result.text, "soft"));
+        list.append(row);
+      }
+      if (!method.results.length) list.append(element("li", "Nothing found.", "soft"));
+      box.append(element("h3", NAMES[method.method][0]), element("p", `${NAMES[method.method][1]} ${method.ms} ms`, "soft about"), list);
+      return box;
+    }));
+  } catch (error) { setStatus(error.message, "error"); }
+  $("send").disabled = false;
+}
+
+function showReport(data) {
+  const best = (key) => Math.max(...data.summary.map((row) => row[key]));
+  $("summary").replaceChildren(...data.summary.map((row) => {
+    const line = document.createElement("tr");
+    line.append(element("td", NAMES[row.method][0]),
+      element("td", row.recall.toFixed(2), "num" + (row.recall === best("recall") ? " best" : "")),
+      element("td", row.mrr.toFixed(2), "num" + (row.mrr === best("mrr") ? " best" : "")),
+      element("td", row.ms + " ms", "num"));
+    return line;
+  }));
+  $("rows").replaceChildren(...data.rows.map((row) => {
+    const line = document.createElement("tr");
+    line.append(element("td", row.question), ...Object.keys(NAMES).map((name) => element("td", row.places[name] ?? "missing", "num")));
+    return line;
+  }));
+  $("report").hidden = false;
+}
+
+async function busyWith(text, work) {
+  setMeasureStatus(text, "busy");
+  $("measure").disabled = true;
+  try { setMeasureStatus((await work()) || ""); } catch (error) { setMeasureStatus(error.message, "error"); }
+  $("measure").disabled = false;
+}
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if ($("question").value.trim()) search($("question").value.trim());
+});
+$("labelled").addEventListener("change", () => {
+  if ($("labelled").value) { $("question").value = $("labelled").value; search($("labelled").value); }
+});
+$("measure").onclick = () => busyWith("Asking every question four times…", async () => {
+  const data = await (await callApi("/api/evaluate", { method: "POST" })).json();
+  showReport(data);
+  return `Done: ${data.questions} questions on ${data.documents} documents.`;
+});
+$("reset").onclick = () => busyWith("Loading the sample…", async () => {
+  showDataset(await (await callApi("/api/dataset?sample=true")).json());
+});
+$("upload").addEventListener("change", () => busyWith("Reading your documents…", async () => {
+  const form = new FormData();
+  form.append("file", $("upload").files[0]);
+  $("upload").value = "";
+  showDataset(await (await callApi("/api/dataset", { method: "POST", body: form })).json());
+  return "Your file is ready.";
+}));
+busyWith("Preparing the sample. The first run downloads a small search model.", async () => {
+  showDataset(await (await callApi("/api/dataset")).json());
+});
+</script>
+</body>
+</html>
