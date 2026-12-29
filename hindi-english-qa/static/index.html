@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hindi and English question answering</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #question{flex:1;min-width:200px;font-size:1.05rem}
+  .answer{font-size:1.25rem;line-height:1.6}
+  .passage{border-left:3px solid var(--line);padding:2px 0 2px 12px;margin-top:14px}
+  .passage.used{border-color:var(--accent)}
+  .passage p{margin:4px 0 0;white-space:pre-line}
+  #files{margin:0;padding-left:20px}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>Hindi and English question answering</h1>
+  <p class="soft">Ask in हिन्दी, English or Hinglish. The answer can come from a document in the other language.</p>
+  <span class="tag" id="mode"></span>
+</header>
+<main class="grid">
+  <section class="card">
+    <h2>Ask</h2>
+    <form class="row" id="form" style="margin-top:0">
+      <input type="text" id="question" maxlength="500" placeholder="अपना सवाल लिखें / Type your question" aria-label="Your question">
+      <button id="send">Ask</button>
+    </form>
+    <div class="row" id="ideas"></div>
+    <div class="status" id="status" role="status"></div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:18px 0">
+    <h2>Documents in use</h2>
+    <ul id="files"></ul>
+    <div class="row">
+      <label class="button quiet">Use my own .txt files<input type="file" id="upload" accept=".txt,.md" multiple hidden></label>
+      <button class="quiet" id="reset">Back to the samples</button>
+    </div>
+  </section>
+  <section class="card">
+    <h2>Answer</h2>
+    <p class="soft" id="empty">Your answer will show here, with the text it came from.</p>
+    <div id="result" aria-live="polite" hidden>
+      <p class="answer" id="answer"></p>
+      <p class="soft" id="meta"></p>
+      <div id="passages"></div>
+    </div>
+  </section>
+</main>
+<script src="/static/ui.js"></script>
+<script>
+const LANGUAGE = { hindi: "Hindi", english: "English", hinglish: "Hinglish" };
+const IDEAS = ["विद्यालय शनिवार को कब बंद होता है?", "मासिक बस पास कितने का है?", "What is the last date for school admission?", "chhatravritti ke liye aavedan kab tak karna hai?", "bus pass kho jaye to kya karna hai?"];
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function showFiles(data) {
+  $("files").replaceChildren(...data.files.map((file) => element("li", `${file.name} (${LANGUAGE[file.language]})`)));
+}
+
+async function ask(question) {
+  $("question").value = question;
+  $("send").disabled = true;
+  setStatus("Searching. The first run also downloads a small search model.", "busy");
+  try {
+    const data = await (await callApi("/api/ask", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question }),
+    })).json();
+    setStatus("");
+    $("answer").textContent = data.answer;
+    $("meta").textContent = `Question language: ${LANGUAGE[data.language]}. Time: ${data.seconds} s.`;
+    const used = data.sources.map((source) => source.text);
+    $("passages").replaceChildren(...data.passages.map((passage) => {
+      const isUsed = used.includes(passage.text);
+      const box = element("div", "", "passage" + (isUsed ? " used" : ""));
+      box.append(element("span", isUsed ? "Source" : "Also found", isUsed ? "tag" : "soft"),
+        element("span", ` ${passage.name}`, "soft"), element("p", passage.text));
+      return box;
+    }));
+    $("empty").hidden = true;
+    $("result").hidden = false;
+  } catch (error) { setStatus(error.message, "error"); }
+  $("send").disabled = false;
+}
+
+async function changeFiles(text, url, options) {
+  setStatus(text, "busy");
+  try {
+    showFiles(await (await callApi(url, options)).json());
+    $("result").hidden = true;
+    $("empty").hidden = false;
+    setStatus("Ready.");
+  } catch (error) { setStatus(error.message, "error"); }
+}
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if ($("question").value.trim()) ask($("question").value.trim());
+});
+$("ideas").replaceChildren(...IDEAS.map((text) => {
+  const button = element("button", text, "quiet");
+  button.onclick = () => ask(text);
+  return button;
+}));
+$("upload").addEventListener("change", () => {
+  const form = new FormData();
+  for (const file of $("upload").files) form.append("files", file);
+  $("upload").value = "";
+  changeFiles("Reading your files…", "/api/documents", { method: "POST", body: form });
+});
+$("reset").onclick = () => changeFiles("Loading the samples…", "/api/documents?sample=true");
+callApi("/api/health").then((r) => r.json()).then((h) => {
+  $("mode").textContent = h.mode === "llm" ? "Answers by " + h.model : "Demo mode: shows the closest sentence in the document's own language";
+});
+changeFiles("Preparing the samples. The first run downloads a small search model.", "/api/documents");
+</script>
+</body>
+</html>
