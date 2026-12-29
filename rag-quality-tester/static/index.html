@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAG quality tester</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  main{padding-bottom:48px;display:grid;gap:20px}
+  .files{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+  .numbers{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-top:18px;align-items:end}
+  .numbers input{width:100%}
+  @media (max-width:600px){.files{grid-template-columns:minmax(0,1fr)}}
+  .drop{padding:20px 14px}
+  .verdict{font-size:1.3rem;font-weight:700;margin:0 0 12px}
+  #rows td:nth-child(3){min-width:220px}
+  .bad-text{color:var(--bad)}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>RAG quality tester</h1>
+  <p class="soft">Ask a RAG setup questions with known answers. See what it finds, what it gets wrong and what it makes up.</p>
+  <span class="tag" id="mode"></span>
+</header>
+<main>
+  <section class="card">
+    <h2>Set up the test</h2>
+    <div class="files">
+      <label class="drop" id="drop-document"><input type="file" accept=".txt,.md"><strong>Document</strong><br><span class="soft" id="document-name">.txt or .md file</span></label>
+      <label class="drop" id="drop-questions"><input type="file" accept=".csv"><strong>Questions</strong><br><span class="soft" id="questions-name">.csv with question and expected_answer</span></label>
+    </div>
+    <form id="form">
+      <div class="numbers">
+        <label class="field">Words in each piece<input type="number" name="chunk_words" value="80" min="20" max="400" required></label>
+        <label class="field">Pieces given to the answer<input type="number" name="top_k" value="3" min="1" max="10" required></label>
+        <label class="field">Hit rate, at least<input type="number" name="min_hit_rate" value="0.8" min="0" max="1" step="0.05" required></label>
+        <label class="field">Correct, at least<input type="number" name="min_correct" value="0.7" min="0" max="1" step="0.05" required></label>
+        <label class="field">Unsupported, at most<input type="number" name="max_unsupported" value="0.1" min="0" max="1" step="0.05" required></label>
+        <label class="field">Average seconds, at most<input type="number" name="max_seconds" value="10" min="0.1" step="0.1" required></label>
+      </div>
+      <div class="row">
+        <button id="run" disabled>Run the test</button>
+        <button type="button" class="quiet" id="sample">Use the sample files</button>
+      </div>
+    </form>
+    <div class="status" id="status" role="status"></div>
+  </section>
+  <section class="card" id="report" aria-live="polite" hidden>
+    <p class="verdict" id="verdict"></p>
+    <div class="scroll"><table>
+      <thead><tr><th>Check</th><th class="num">Result</th><th class="num">Limit</th><th></th></tr></thead>
+      <tbody id="checks"></tbody>
+    </table></div>
+    <h2 style="margin-top:26px">Each question</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Question</th><th>Expected</th><th>Answer</th><th>Found by search</th><th>Correct</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+    <div class="row"><button class="quiet" id="save">Download the report</button></div>
+  </section>
+</main>
+<script src="/static/ui.js"></script>
+<script>
+const files = { document: null, questions: null };
+let report = null;
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function setFile(kind, file) {
+  files[kind] = file;
+  $(kind + "-name").textContent = file.name;
+  $("run").disabled = !(files.document && files.questions);
+}
+
+function tag(good, yes, no) {
+  const cell = document.createElement("td");
+  if (good === null) cell.append(element("span", "no answer to find", "soft"));
+  else cell.append(element("span", good ? yes : no, good ? "tag" : "tag bad"));
+  return cell;
+}
+
+function show(data) {
+  report = data;
+  const right = data.rows.filter((row) => row.correct).length;
+  $("verdict").textContent = `${data.passed ? "Passed" : "Failed"}: ${right} of ${data.rows.length} answers are correct`;
+  $("verdict").className = "verdict" + (data.passed ? "" : " bad-text");
+  $("checks").replaceChildren(...data.checks.map((check) => {
+    const line = document.createElement("tr");
+    const percent = check.name !== "Average seconds";
+    const format = (value) => value === null ? "none" : percent ? Math.round(value * 100) + "%" : value + " s";
+    line.append(element("td", check.name), element("td", format(check.value), "num"),
+      element("td", `${check.rule} ${format(check.limit)}`, "num"), tag(check.passed, "pass", "fail"));
+    return line;
+  }));
+  $("rows").replaceChildren(...data.rows.map((row) => {
+    const line = document.createElement("tr");
+    const answer = element("td", row.answer);
+    if (row.unsupported.length) answer.append(element("div", "Not backed by the document: " + row.unsupported.join(" "), "bad-text"));
+    line.append(element("td", row.question), element("td", row.expected || "not in the document", row.expected ? "" : "soft"), answer,
+      tag(row.hit, "yes", "no"), tag(row.correct, "yes", "no"));
+    return line;
+  }));
+  $("report").hidden = false;
+}
+
+$("form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData($("form"));
+  form.append("document", files.document);
+  form.append("questions", files.questions);
+  $("run").disabled = true;
+  setStatus("Asking every question. The first run also downloads a small search model.", "busy");
+  try {
+    show(await (await callApi("/api/run", { method: "POST", body: form })).json());
+    setStatus("");
+  } catch (error) { setStatus(error.message, "error"); }
+  $("run").disabled = false;
+});
+$("sample").onclick = async () => {
+  try {
+    setFile("document", await loadSample("coffee_machine.txt"));
+    setFile("questions", await loadSample("questions.csv"));
+    setStatus("Sample files are ready. Press Run the test.");
+  } catch (error) { setStatus(error.message, "error"); }
+};
+$("save").onclick = () => download("rag_report.json", JSON.stringify(report, null, 2), "application/json");
+setupDrop("drop-document", (file) => setFile("document", file));
+setupDrop("drop-questions", (file) => setFile("questions", file));
+callApi("/api/health").then((r) => r.json()).then((h) => {
+  $("mode").textContent = h.mode === "llm" ? "Testing answers by " + h.model : "Demo mode: answers are sentences picked by simple rules, no language model";
+});
+</script>
+</body>
+</html>
