@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Corrective RAG</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  #question{flex:1;min-width:200px}
+  .flow{margin:12px 0 0;font-size:.92rem}
+  .steps{list-style:none;margin:0;padding:0}
+  .steps>li{border-left:2px solid var(--line);padding:0 0 18px 18px;margin-left:6px;position:relative}
+  .steps>li::before{content:"";position:absolute;left:-7px;top:6px;width:12px;height:12px;border-radius:50%;background:var(--accent)}
+  .steps>li.retry::before,.steps>li.stop::before{background:var(--bad)}
+  .steps>li:last-child{border-color:transparent;padding-bottom:0}
+  .steps b{display:block}
+  .passage{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-top:8px;font-size:.88rem}
+  .passage.off{opacity:.72}
+  .passage .tag{margin-right:6px}
+  .answer{font-size:1.15rem}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>Corrective RAG</h1>
+  <p class="soft">This search checks its own results. When they are poor, it rewrites the question and tries again.</p>
+  <span class="tag" id="mode"></span>
+</header>
+<main class="grid">
+  <section class="card">
+    <h2>Ask</h2>
+    <form class="row" id="form" style="margin-top:0">
+      <input type="text" id="question" maxlength="500" placeholder="Ask about the housing handbook" aria-label="Your question">
+      <button id="send">Ask</button>
+    </form>
+    <div class="row" id="ideas"></div>
+    <div class="row">
+      <label for="tries" class="soft">Rewrites allowed</label>
+      <select id="tries"><option value="0">0 (plain RAG)</option><option>1</option><option selected>2</option><option>3</option></select>
+    </div>
+    <div class="row">
+      <label class="button quiet">Use my own .txt or .md file<input type="file" id="upload" accept=".txt,.md" hidden></label>
+      <span class="soft" id="document">Using the sample: housing_handbook.md</span>
+    </div>
+    <div class="status" id="status" role="status"></div>
+    <div id="result" aria-live="polite" hidden>
+      <h2>Answer</h2>
+      <p class="answer" id="answer"></p>
+      <p class="soft" id="meta"></p>
+    </div>
+  </section>
+  <section class="card">
+    <h2>What happened, step by step</h2>
+    <p class="soft" id="empty">Search → check the results → answer. Poor results go to: rewrite → search again. Your question's steps will show here.</p>
+    <ol class="steps" id="steps"></ol>
+  </section>
+</main>
+<script src="/static/ui.js"></script>
+<script>
+const LABELS = { search: "Search", grade: "Check the results", rewrite: "Rewrite the question", answer: "Answer", stop: "Stop" };
+const IDEAS = ["When is water supplied?", "My cousin is staying over, where can they leave the car?", "What do I cough up every month?", "Is there a helicopter pad?"];
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function showSteps(steps) {
+  $("empty").hidden = true;
+  $("steps").replaceChildren(...steps.map((step) => {
+    const kind = step.step === "rewrite" ? "retry" : step.step === "stop" ? "stop" : "";
+    const row = element("li", "", kind);
+    const quoted = step.step === "search" || step.step === "rewrite";
+    row.append(element("b", LABELS[step.step]), element("span", quoted ? `“${step.text}”` : step.text, "soft"));
+    for (const passage of step.passages) {
+      const box = element("div", "", "passage" + (passage.good ? "" : " off"));
+      box.append(element("span", passage.good ? "useful" : "not useful", "tag" + (passage.good ? "" : " bad")),
+        element("strong", passage.title), element("div", passage.text));
+      row.append(box);
+    }
+    return row;
+  }));
+}
+
+async function ask(question) {
+  $("question").value = question;
+  $("send").disabled = true;
+  $("result").hidden = true;
+  setStatus("Searching and checking. The first run also downloads a small search model.", "busy");
+  try {
+    const data = await (await callApi("/api/ask", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, max_rewrites: Number($("tries").value) }),
+    })).json();
+    setStatus("");
+    $("answer").textContent = data.answer;
+    const from = data.sources.map((source) => source.title).filter(Boolean).join(", ");
+    $("meta").textContent = `${from ? "From: " + from + ". " : ""}Rewrites: ${data.rewrites}. Time: ${data.seconds} s.`;
+    $("result").hidden = false;
+    showSteps(data.steps);
+  } catch (error) { setStatus(error.message, "error"); }
+  $("send").disabled = false;
+}
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if ($("question").value.trim()) ask($("question").value.trim());
+});
+$("ideas").replaceChildren(...IDEAS.map((text) => {
+  const button = element("button", text, "quiet");
+  button.onclick = () => ask(text);
+  return button;
+}));
+$("upload").addEventListener("change", async () => {
+  const form = new FormData();
+  form.append("file", $("upload").files[0]);
+  $("upload").value = "";
+  setStatus("Reading your file…", "busy");
+  try {
+    const doc = await (await callApi("/api/document", { method: "POST", body: form })).json();
+    $("document").textContent = `Using ${doc.name} (${doc.chunks} pieces)`;
+    $("question").placeholder = "Ask about " + doc.name;
+    $("ideas").replaceChildren();
+    $("result").hidden = true;
+    $("steps").replaceChildren();
+    setStatus("Ready.");
+  } catch (error) { setStatus(error.message, "error"); }
+});
+callApi("/api/health").then((r) => r.json()).then((h) => {
+  $("mode").textContent = h.mode === "llm" ? "Checks and answers by " + h.model : "Demo mode: simple word rules, no language model";
+});
+</script>
+</body>
+</html>
