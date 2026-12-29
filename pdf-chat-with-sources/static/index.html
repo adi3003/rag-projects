@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF chat with sources</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  .turn{border-top:1px solid var(--line);padding-top:16px;margin-top:16px}
+  .turn h3{font-size:1rem;margin:0 0 6px}
+  .source{border-left:3px solid var(--accent);padding:2px 0 2px 12px;margin:12px 0 0}
+  .source b{font-size:.85rem;color:var(--soft)}
+  .source p{margin:2px 0 0;white-space:pre-line}
+  #question{flex:1;min-width:200px}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>PDF chat with sources</h1>
+  <p class="soft">Ask a question about a PDF. You get the page number and the exact lines behind every answer.</p>
+  <span class="tag" id="mode"></span>
+</header>
+<main class="grid">
+  <section class="card">
+    <h2>1. Add a PDF</h2>
+    <label class="drop" id="drop">
+      <input type="file" accept="application/pdf,.pdf">
+      <strong>Choose a PDF or drop it here</strong><br><span class="soft">Up to 15 MB and 300 pages, with real text (not a scan)</span>
+    </label>
+    <div class="row">
+      <button class="quiet" data-sample="library_handbook.pdf">Try the library handbook</button>
+      <button class="quiet" data-sample="price_list_with_trap.pdf">Try a PDF with a hidden order</button>
+    </div>
+    <div class="status" id="status" role="status"></div>
+    <p id="warning" class="status error" hidden></p>
+  </section>
+  <section class="card">
+    <h2>2. Ask</h2>
+    <form class="row" id="form" style="margin-top:0">
+      <input type="text" id="question" maxlength="500" placeholder="Add a PDF first" aria-label="Your question" disabled>
+      <button id="send" disabled>Ask</button>
+    </form>
+    <div class="row" id="ideas"></div>
+    <div id="answers" aria-live="polite"></div>
+  </section>
+</main>
+<script src="/static/ui.js"></script>
+<script>
+const IDEAS = {
+  "library_handbook.pdf": ["What is the late fee?", "How many books can a child borrow?", "Is there a swimming pool?"],
+  "price_list_with_trap.pdf": ["How much is a puncture repair?", "Which day is the shop closed?"],
+};
+let docId = null;
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function setReady(ready) {
+  $("question").disabled = $("send").disabled = !ready;
+  $("question").placeholder = ready ? "Type your question" : "Add a PDF first";
+}
+
+async function addPdf(file) {
+  setStatus("Reading " + file.name + ". The first run also downloads a small search model.", "busy");
+  setReady(false);
+  $("warning").hidden = true;
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    const doc = await (await callApi("/api/pdf", { method: "POST", body: form })).json();
+    docId = doc.doc_id;
+    setStatus(`${doc.name}: ${doc.pages} ${doc.pages === 1 ? "page" : "pages"} ready.`);
+    if (doc.suspicious_pages.length) {
+      $("warning").textContent = `Page ${doc.suspicious_pages.join(", ")} has text that tries to give orders to an AI. It is treated as plain text.`;
+      $("warning").hidden = false;
+    }
+    $("answers").replaceChildren();
+    $("ideas").replaceChildren(...(IDEAS[file.name] || []).map((text) => {
+      const button = element("button", text, "quiet");
+      button.onclick = () => askQuestion(text);
+      return button;
+    }));
+    setReady(true);
+  } catch (error) { setStatus(error.message, "error"); setReady(docId !== null); }
+}
+
+async function askQuestion(question) {
+  const turn = element("div", "", "turn");
+  const reply = element("p", "Looking in the PDF…", "status busy");
+  turn.append(element("h3", question), reply);
+  $("answers").prepend(turn);
+  $("send").disabled = true;
+  try {
+    const result = await (await callApi("/api/ask", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_id: docId, question }),
+    })).json();
+    reply.className = result.found ? "" : "soft";
+    reply.textContent = result.answer;
+    for (const source of result.sources) {
+      const box = element("div", "", "source");
+      const lines = source.first_line === source.last_line ? `line ${source.first_line}` : `lines ${source.first_line} to ${source.last_line}`;
+      box.append(element("b", `Page ${source.page}, ${lines}`), element("p", source.text));
+      turn.append(box);
+    }
+  } catch (error) { reply.textContent = error.message; reply.className = "status error"; }
+  $("send").disabled = false;
+}
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const question = $("question").value.trim();
+  if (question) { askQuestion(question); $("question").value = ""; }
+});
+setupDrop("drop", addPdf);
+document.querySelectorAll("[data-sample]").forEach((button) => {
+  button.onclick = async () => {
+    try { addPdf(await loadSample(button.dataset.sample)); } catch (error) { setStatus(error.message, "error"); }
+  };
+});
+callApi("/api/health").then((r) => r.json()).then((h) => {
+  $("mode").textContent = h.mode === "llm" ? "Answers by " + h.model : "Demo mode: shows the best matching sentences, no language model";
+});
+</script>
+</body>
+</html>
