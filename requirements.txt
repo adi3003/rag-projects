@@ -1,0 +1,15 @@
+# Web app
+fastapi
+uvicorn
+python-multipart
+httpx
+
+# RAG
+numpy
+pypdf
+fastembed
+langgraph
+
+# Tests, and making the sample PDFs
+pytest
+fpdf2
